@@ -1,0 +1,41 @@
+services:
+  nginx:
+    # Debian-based, not -alpine: Alpine images fail with "exec format error"
+    # on some Docker Desktop installs.
+    image: nginx:1.29
+    hostname: nginx-demo
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - nginx-logs:/var/log/nginx-demo
+    ports:
+      - "8080:80"
+
+  otelcol:
+    image: otel/opentelemetry-collector-contrib:latest
+    # resourcedetection/system reads this, so it becomes host.name in
+    # Elasticsearch — the field every NGINX template groups by.
+    hostname: nginx-demo
+    command: ["--config=/etc/otelcol/config.yaml"]
+    # The image's default user cannot write the file_storage volume, which the
+    # filelog receivers use for read checkpoints.
+    user: "0:0"
+    env_file: .env
+    volumes:
+      - ./otelcol/config.yaml:/etc/otelcol/config.yaml:ro
+      - nginx-logs:/var/log/nginx-demo:ro
+      - otel-storage:/var/otelcol/storage
+    depends_on:
+      - nginx
+
+  traffic:
+    # busybox is statically linked, so it avoids the Alpine/musl breakage above.
+    image: busybox:latest
+    entrypoint: ["sh", "/traffic.sh"]
+    volumes:
+      - ./traffic.sh:/traffic.sh:ro
+    depends_on:
+      - nginx
+
+volumes:
+  nginx-logs:
+  otel-storage:

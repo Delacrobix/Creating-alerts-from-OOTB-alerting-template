@@ -1,0 +1,102 @@
+# Adapted from the NGINX OpenTelemetry Assets integration setup:
+# https://www.elastic.co/docs/reference/integrations/nginx_otel
+#
+# Changes from the docs: log paths point at /var/log/nginx-demo, the nginx
+# endpoint resolves the compose service, and the Elasticsearch exporter
+# authenticates with an API key instead of user/password.
+
+extensions:
+  file_storage:
+    directory: /var/otelcol/storage
+
+receivers:
+  nginx:
+    endpoint: "http://nginx:80/nginx_status"
+    collection_interval: 10s
+
+  filelog/nginx_access:
+    include: [/var/log/nginx-demo/access.log]
+    include_file_path: true
+    start_at: beginning
+    storage: file_storage
+
+  filelog/nginx_error:
+    include: [/var/log/nginx-demo/error.log]
+    include_file_path: true
+    start_at: beginning
+    multiline:
+      line_start_pattern: '^\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}'
+    storage: file_storage
+
+processors:
+  transform/parse_nginx_access/log:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - IsMatch(body, "^[\\d.]+ - .+ \\[.+\\] \".+\" \\d+ \\d+ \".+\" \".+\"")
+        statements:
+          - set(body, ExtractGrokPatterns(body, "%{IPORHOST:source.address} - (-|%{DATA:user.name}) \\[%{HTTPDATE:nginx.access.time}\\] \"%{WORD:http.request.method} %{DATA:url.original} HTTP/%{NUMBER:http.version}\" %{NUMBER:http.response.status_code:long} %{NUMBER:http.response.body.size:long} \"(-|%{DATA:http.request.referrer})\" \"(-|%{DATA:user_agent.original})\"", true))
+          - set(attributes["data_stream.dataset"], "nginx.access")
+          - set(attributes["event.name"], "nginx.access")
+          - set(time, Time(body["nginx.access.time"], "%d/%b/%Y:%H:%M:%S %z"))
+          - delete_key(body, "nginx.access.time")
+          - set(attributes["http.response.status_code"], body["http.response.status_code"])
+          - set(attributes["http.request.method"], body["http.request.method"])
+          - set(attributes["url.original"], body["url.original"])
+          - set(attributes["source.address"], body["source.address"])
+          - set(attributes["http.response.body.size"], body["http.response.body.size"])
+          - set(attributes["http.version"], body["http.version"])
+          - set(attributes["user_agent.original"], body["user_agent.original"])
+      - context: log
+        conditions:
+          - body["user_agent.original"] != nil
+        statements:
+          - merge_maps(body, UserAgent(body["user_agent.original"]), "upsert")
+          - set(attributes["user_agent.name"], body["user_agent.name"])
+
+  transform/parse_nginx_error/log:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        conditions:
+          - IsMatch(body, "^\\d{4}/\\d{2}/\\d{2} \\d{2}:\\d{2}:\\d{2} \\[.+\\]")
+        statements:
+          - 'set(body, ExtractGrokPatterns(body, "%{DATA:nginx.error.time} \\[%{LOGLEVEL:log.level}\\] %{NUMBER:process.pid:long}#%{NUMBER:process.thread.id:long}: (\\*%{NUMBER:nginx.error.connection_id:long} )?%{GREEDYMULTILINE:message}", true, ["GREEDYMULTILINE=(.|\\n)*", "LOGLEVEL=[a-zA-Z]+"]))'
+          - set(attributes["data_stream.dataset"], "nginx.error")
+          - set(attributes["event.name"], "nginx.error")
+          - set(severity_text, body["log.level"])
+          - set(attributes["log.level"], body["log.level"])
+          - set(attributes["message"], body["message"])
+          - set(attributes["process.pid"], body["process.pid"])
+
+  resourcedetection/system:
+    detectors: ["system"]
+    system:
+      hostname_sources: ["os"]
+
+exporters:
+  elasticsearch:
+    endpoint: ${env:ELASTICSEARCH_URL}
+    api_key: ${env:ELASTICSEARCH_API_KEY}
+    mapping:
+      mode: otel
+
+service:
+  extensions: [file_storage]
+  pipelines:
+    logs/nginx_access:
+      receivers: [filelog/nginx_access]
+      processors: [transform/parse_nginx_access/log, resourcedetection/system]
+      exporters: [elasticsearch]
+    logs/nginx_error:
+      receivers: [filelog/nginx_error]
+      processors: [transform/parse_nginx_error/log, resourcedetection/system]
+      exporters: [elasticsearch]
+    metrics:
+      receivers: [nginx]
+      processors: [resourcedetection/system]
+      exporters: [elasticsearch]
+  telemetry:
+    logs:
+      level: info
